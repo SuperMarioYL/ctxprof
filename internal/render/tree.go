@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/SuperMarioYL/ctxprof/internal/parser"
 	"github.com/charmbracelet/lipgloss"
@@ -91,14 +92,14 @@ func Tree(w io.Writer, alloc parser.Allocation, opts TreeOptions) error {
 	if alloc.WindowMax > 0 {
 		pct := float64(alloc.WindowOccupancy) / float64(alloc.WindowMax) * 100
 		fmt.Fprintf(w, "session %s — %s / %s tokens (%.0f%% of window, peak single-turn footprint)\n",
-			alloc.SessionID,
+			sanitizeControl(alloc.SessionID),
 			humanInt(alloc.WindowOccupancy),
 			humanInt(alloc.WindowMax),
 			pct,
 		)
 	} else {
 		fmt.Fprintf(w, "session %s — %s tokens peak window footprint\n",
-			alloc.SessionID,
+			sanitizeControl(alloc.SessionID),
 			humanInt(alloc.WindowOccupancy),
 		)
 	}
@@ -164,7 +165,7 @@ func Tree(w io.Writer, alloc parser.Allocation, opts TreeOptions) error {
 				ibranch = "└──"
 			}
 			fmt.Fprintf(w, "%s%s %s %s\n",
-				prefix, ibranch, padRight(truncate(it.Name, 28), 28),
+				prefix, ibranch, padRight(truncate(sanitizeControl(it.Name), 28), 28),
 				rightAlign(humanInt(it.Tokens), 8),
 			)
 		}
@@ -252,6 +253,46 @@ func padRight(s string, width int) string {
 		return s
 	}
 	return s + strings.Repeat(" ", width-w)
+}
+
+// sanitizeControl replaces every Unicode control rune in s with its visible
+// escape ("\n", "\r", "\t", "\x1b", ...) so session-derived text cannot
+// restructure or drive the terminal.
+//
+// Every name ctxprof prints — a Read's file_path, a Skill's command, an MCP
+// server, a session id — is read verbatim from the session JSONL, which the CLI
+// does not own. Two consequences if it is printed raw: a newline fabricates an
+// extra tree/table row (an attacker-controlled name can print a fake bucket
+// line), and an ESC byte starts an ANSI/OSC sequence that can recolor, move the
+// cursor or write the clipboard even when --no-color is set. Escaping keeps the
+// row intact and shows the user exactly what the name contains; deleting the
+// rune would silently join "/tmp/a" + "b.go" into a path that never existed.
+//
+// Only terminal rendering sanitizes. The --json surfaces stay raw: there the
+// encoder owns escaping and a path must round-trip byte-for-byte.
+func sanitizeControl(s string) string {
+	if !strings.ContainsFunc(s, unicode.IsControl) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for _, r := range s {
+		if !unicode.IsControl(r) {
+			b.WriteRune(r)
+			continue
+		}
+		switch r {
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		}
+	}
+	return b.String()
 }
 
 // truncate shortens s to at most width display columns, appending an ellipsis

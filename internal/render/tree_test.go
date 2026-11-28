@@ -98,3 +98,75 @@ func TestTree_CJKItemNameRendersCleanly(t *testing.T) {
 		t.Error("Tree output dropped the CJK skill name prefix")
 	}
 }
+
+// --- fix: session-derived names could forge rows / inject ANSI ----------------
+//
+// Item names are read verbatim from the session JSONL (a Read's file_path, a
+// Skill's command, an MCP server segment), and nothing in the render layer
+// filtered control characters: an ESC byte reached the terminal even with
+// --no-color, and a newline in a name fabricated an extra tree row. These pin
+// the escape-instead-of-emit behavior at the helper and end-to-end.
+
+func TestSanitizeControl_EscapesControlRunes(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"/tmp/evil\x1b[31mRED\x1b[0m.go", `/tmp/evil\x1b[31mRED\x1b[0m.go`},
+		{"/tmp/a\n└── file 999999 (99.9%)", `/tmp/a\n└── file 999999 (99.9%)`},
+		{"tab\there", `tab\there`},
+		{"cr\rhere", `cr\rhere`},
+		{"/tmp/plain.go", "/tmp/plain.go"}, // untouched fast path
+		{"docs/incidents/2026-05.md", "docs/incidents/2026-05.md"},
+	}
+	for _, tc := range cases {
+		if got := sanitizeControl(tc.in); got != tc.want {
+			t.Errorf("sanitizeControl(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	// The sanitized form must never carry a raw control byte.
+	for _, tc := range cases {
+		for _, r := range sanitizeControl(tc.in) {
+			if r < 0x20 || r == 0x7f {
+				t.Errorf("sanitizeControl(%q) still contains control rune %#x", tc.in, r)
+			}
+		}
+	}
+}
+
+// TestTree_ControlCharsCannotForgeRows drives the full tree: a name carrying a
+// newline plus tree glyphs must render on ONE line (no fabricated row), and an
+// ESC must not reach the output.
+func TestTree_ControlCharsCannotForgeRows(t *testing.T) {
+	const forged = "/tmp/a\n└── x"
+	alloc := parser.Allocation{
+		SessionID:        "sess\x1b]8;;http://evil\x07",
+		CumulativeTokens: 1000,
+		WindowOccupancy:  1000,
+		WindowMax:        200_000,
+		Estimated:        true,
+		Buckets: map[parser.Bucket]parser.BucketBreakdown{
+			parser.BucketFile: {
+				Tokens: 1000,
+				Items: []parser.Item{
+					{Name: forged, Tokens: 1000},
+				},
+			},
+		},
+	}
+	var buf bytes.Buffer
+	if err := Tree(&buf, alloc, TreeOptions{NoColor: true}); err != nil {
+		t.Fatalf("Tree: %v", err)
+	}
+	out := buf.String()
+	if strings.ContainsRune(out, 0x1b) || strings.ContainsRune(out, 0x07) {
+		t.Errorf("Tree output carries a raw control byte (ANSI/OSC injection):\n%q", out)
+	}
+	// headline + cumulative + bucket + item + blank + two note lines.
+	if got, want := strings.Count(out, "\n"), 7; got != want {
+		t.Errorf("Tree output has %d newlines, want %d — a name forged extra rows:\n%s", got, want, out)
+	}
+	if !strings.Contains(out, `/tmp/a\n└── x`) {
+		t.Errorf("Tree output does not show the escaped name:\n%s", out)
+	}
+	if strings.Contains(out, "\n└── x") {
+		t.Errorf("Tree output forged a fake bucket row:\n%s", out)
+	}
+}

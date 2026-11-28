@@ -5,6 +5,72 @@ All notable changes to ctxprof will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] — 2026-11-29
+
+Correctness pass. Three fixes and one gate fix from the grill bug-hunt over the
+shipped v0.12.0 source — no new features, no new Go deps, still read-only and
+terminal-only.
+
+### Fixed
+- **Session-derived names can no longer forge tree rows or inject terminal
+  control sequences.** Every name ctxprof prints — a Read's `file_path`, a
+  Skill's `input.command`, an MCP server segment, a session id — was written to
+  the terminal verbatim, and nothing in `internal/render` filtered control
+  characters. Two observable effects on the shipped v0.12.0: a `file_path` of
+  `/tmp/evil\u001b[31mRED\u001b[0m.go` printed raw ANSI escapes in both the tree
+  and the `--cut-candidates` rows **even with `--no-color`**, and a `file_path`
+  containing a newline (`/tmp/a\n└── file 999999 (99.9%)`) fabricated an extra
+  tree row that looked exactly like a real bucket line. `Tree`/`CutCandidates`/
+  `Trend`/`Compare` now pass untrusted text through `sanitizeControl`
+  (`internal/render/tree.go`), which renders each control rune as its visible
+  escape (`\n`, `\t`, `\x1b`, …) instead of emitting it, so the row stays intact
+  and the user sees exactly what the name contains. The `--json` surfaces are
+  unchanged: there `encoding/json` owns escaping and paths still round-trip raw.
+  Covered by `internal/render/tree_test.go`
+  (`TestSanitizeControl_EscapesControlRunes`,
+  `TestTree_ControlCharsCannotForgeRows`) and `cmd/ctxprof/main_test.go`
+  (`TestControlCharsInSessionTextAreNotEmittedRaw`).
+- **One over-long JSONL line no longer aborts the whole session.** `ParseReader`
+  capped lines at 64 MiB with `bufio.Scanner` and turned any scanner error into a
+  fatal parse error, so a single line over the cap ended the run with
+  `Error: scan jsonl: bufio.Scanner: token too long` and exit 1 — discarding
+  every other turn in the file — even though v0.12 had just established that an
+  unreadable line is skipped and counted, not fatal. Claude Code writes a whole
+  `tool_result` into one line, so a large file/blob dump (base64 expands ~4/3)
+  reaches the cap in ordinary use. The parser now reads with a `bufio.Reader`
+  loop that keeps at most `maxLineBytes` of a line, drains the remainder of an
+  over-cap line through its newline, and counts that one line as malformed, so
+  the turns around it still parse and the existing stderr warning reports the
+  incomplete totals. Covered by `internal/parser/session_limit_test.go`
+  (`TestParseReader_SkipsOverCapLineAndKeepsTheRest`,
+  `TestParseReader_UnderCapAndBlankLinesUnaffected`) and
+  `cmd/ctxprof/main_test.go` (`TestOversizedSessionLineWarnsInsteadOfFailing`).
+- **A file with no assistant turn carrying `message.usage` no longer reports a
+  confident `0%`.** An empty file, a JSONL that is not a session at all, a
+  user-turns-only record or a subagent transcript used to render
+  `session  — 0 / 200,000 tokens (0% of window)` and exit 0 with nothing on
+  stderr — indistinguishable from a real session that used no context, and easy
+  to hit because bare `ctxprof` auto-discovers the newest `.jsonl` under
+  `~/.claude/projects/`. `parseSession` now warns once on stderr when no turn
+  carries usage, for every command that reports totals (root, `attribute`,
+  `parse`, `trend`, `compare`); output and exit code are unchanged. Covered by
+  `cmd/ctxprof/main_test.go` (`TestNoUsageSessionWarnsInsteadOfConfidentZero`,
+  `TestSessionWithUsageEmitsNoEmptyWarning`).
+
+### Changed
+- **The `allocation_v1` emission gate now inspects the document the CLI really
+  emits.** `TestSchema_EmittedDocumentsValidate`
+  (`internal/schema/allocation_v1_test.go`) builds a handcrafted map, so any key
+  the encoder adds stays invisible to it — the exact failure mode of the v0.3
+  `cut_candidates` bug it was written for. Verified by adding a `probe` field to
+  `parser.Allocation`: the old test still passed while `ctxprof --json` emitted a
+  schema-invalid top-level key. The new
+  `TestJSONOutputValidatesAgainstEmbeddedSchema` (`cmd/ctxprof/main_test.go`) runs
+  the real `--json --cut-candidates` path and checks every emitted top-level key,
+  bucket key, item key and cut-candidate field against the embedded schema bytes
+  (and every required key) — it fails on the `probe` drift. The old test keeps
+  its structural role with a corrected doc comment.
+
 ## [0.12.0] — 2026-10-24
 
 Correctness pass. Three fixes from the grill bug-hunt over the shipped v0.11.0

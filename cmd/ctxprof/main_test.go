@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/SuperMarioYL/ctxprof/internal/parser"
+	"github.com/SuperMarioYL/ctxprof/internal/schema"
 )
 
 // writeSession drops a minimal two-turn Claude Code JSONL file and returns its path.
@@ -543,5 +544,228 @@ func TestDemoTapeHasNoRetiredFieldOrLicenseMismatch(t *testing.T) {
 	}
 	if strings.Contains(string(lic), "Apache License") && strings.Contains(s, "MIT") {
 		t.Error("docs/demo.tape claims MIT while LICENSE is Apache-2.0 — the rendered gif advertises the wrong license")
+	}
+}
+
+// --- fix: session-derived text reached the terminal raw ----------------------
+//
+// Item names (a Read's file_path, a Skill's command) and session ids come
+// verbatim from the JSONL. Pre-fix an ESC byte reached the terminal even with
+// --no-color and a newline fabricated an extra tree row. The render layer now
+// escapes control runes; --json must still carry the raw string.
+func TestControlCharsInSessionTextAreNotEmittedRaw(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "ctrl.jsonl")
+	lines := []string{
+		`{"sessionId":"sess\u001b[31m","message":{"role":"user","content":[{"type":"tool_use","id":"tu_1","name":"Read","input":{"file_path":"/tmp/a\n└── x"}}]}}`,
+		`{"sessionId":"sess\u001b[31m","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":[{"type":"text","text":"package main"}]}]}}`,
+		`{"sessionId":"sess\u001b[31m","message":{"role":"assistant","usage":{"input_tokens":900,"output_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"done"}]}}`,
+	}
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write session: %v", err)
+	}
+
+	out, err := runCmd(t, p, "--no-color", "--cut-candidates", "3")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	if strings.ContainsRune(out, 0x1b) {
+		t.Errorf("tree/cut-candidate output carries a raw ESC byte despite --no-color:\n%q", out)
+	}
+	// The item row must contain the escaped name, and the newline in it must not
+	// have started a line that looks like a bucket row.
+	if !strings.Contains(out, `/tmp/a\n└── x`) {
+		t.Errorf("expected the escaped item name in the output:\n%s", out)
+	}
+	if strings.Contains(out, "\n└── x") {
+		t.Errorf("a newline in a file_path forged an extra row:\n%s", out)
+	}
+
+	// The JSON surface is a data surface: the raw path must round-trip untouched
+	// (the control runes are only escaped for the terminal).
+	jout, err := runCmd(t, p, "--json", "--no-color")
+	if err != nil {
+		t.Fatalf("--json run: %v\n%s", err, jout)
+	}
+	if !strings.Contains(jout, `\n└── x`) {
+		t.Errorf("--json should carry the raw file_path (JSON-escaped newline):\n%s", jout)
+	}
+}
+
+// --- fix: an over-cap JSONL line aborted the whole session -------------------
+//
+// The parser's 64 MiB line cap used to be fatal for the entire file
+// ("Error: scan jsonl: bufio.Scanner: token too long", exit 1, no tree) even
+// though the turns around the over-long line were perfectly readable. Claude Code
+// puts a whole tool_result in one line, so a large file/blob dump crosses the cap
+// in ordinary use. The over-cap line is now skipped, counted and warned about,
+// exactly like the invalid-JSON lines v0.12 already skips.
+func TestOversizedSessionLineWarnsInsteadOfFailing(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "bigline.jsonl")
+	var b strings.Builder
+	b.WriteString(`{"sessionId":"big","message":{"role":"assistant","usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"before"}]}}` + "\n")
+	b.WriteString(`{"sessionId":"big","message":{"role":"assistant","usage":{"input_tokens":70000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"`)
+	b.WriteString(strings.Repeat("x", 65<<20)) // one line over the 64 MiB cap
+	b.WriteString(`"}]}}` + "\n")
+	b.WriteString(`{"sessionId":"big","message":{"role":"assistant","usage":{"input_tokens":2000,"output_tokens":700,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"after"}]}}` + "\n")
+	if err := os.WriteFile(p, []byte(b.String()), 0o644); err != nil {
+		t.Fatalf("write session: %v", err)
+	}
+
+	out, err := runCmd(t, p, "--no-color")
+	if err != nil {
+		t.Fatalf("an over-cap line must not fail the run, got: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "token too long") {
+		t.Errorf("run still reports the fatal scanner error:\n%s", out)
+	}
+	// Cumulative is the two readable turns only: 1,500 + 2,700.
+	if !strings.Contains(out, "4,200 tokens cumulative") {
+		t.Errorf("expected 4,200 cumulative tokens from the two readable turns:\n%s", out)
+	}
+	if !strings.Contains(out, "warning: skipped 1 unparseable line") {
+		t.Errorf("the skipped over-cap line must be reported:\n%s", out)
+	}
+}
+
+// --- fix: a degenerate session rendered a confident 0% -----------------------
+//
+// A file with no assistant turn carrying message.usage (empty, not a session,
+// user-turns-only, a subagent transcript) used to render "0 / 200,000 tokens
+// (0% of window)" and exit 0 with nothing on stderr — indistinguishable from a
+// real session that used no context. It must now say so.
+func TestNoUsageSessionWarnsInsteadOfConfidentZero(t *testing.T) {
+	dir := t.TempDir()
+	userOnly := filepath.Join(dir, "useronly.jsonl")
+	if err := os.WriteFile(userOnly, []byte(
+		`{"sessionId":"only-user","message":{"role":"user","content":"hello"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runCmd(t, userOnly, "--no-color")
+	if err != nil {
+		t.Fatalf("degenerate session should still exit 0, got: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "warning: no assistant turns with usage") {
+		t.Errorf("expected a no-usage warning for a user-only session:\n%s", out)
+	}
+
+	// An empty file (and a file that is not a session at all) behaves the same.
+	empty := filepath.Join(dir, "empty.jsonl")
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCmd(t, empty, "--no-color")
+	if err != nil {
+		t.Fatalf("empty session should still exit 0, got: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "warning: no assistant turns with usage") {
+		t.Errorf("expected a no-usage warning for an empty file:\n%s", out)
+	}
+}
+
+// TestSessionWithUsageEmitsNoEmptyWarning keeps the new diagnostic honest: a
+// normal session must not trigger it.
+func TestSessionWithUsageEmitsNoEmptyWarning(t *testing.T) {
+	sess := writeSession(t)
+	out, err := runCmd(t, sess, "--no-color")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "no assistant turns with usage") {
+		t.Errorf("a session with usage must not warn about missing usage:\n%s", out)
+	}
+}
+
+// --- fix: the allocation_v1 emission gate validated a handcrafted document ---
+//
+// internal/schema's TestSchema_EmittedDocumentsValidate checks a literal map it
+// builds itself, so it cannot see the encoder: adding an undeclared field to
+// parser.Allocation (verified: `Probe bool `json:"probe"“) made `ctxprof --json`
+// emit a schema-invalid top-level key while that test still PASSED. This gate
+// decodes the document the real CLI emits and compares its keys with the schema
+// bytes the binary embeds.
+func TestJSONOutputValidatesAgainstEmbeddedSchema(t *testing.T) {
+	var schemaDoc struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
+	}
+	if err := json.Unmarshal(schema.AllocationV1, &schemaDoc); err != nil {
+		t.Fatalf("decode embedded schema: %v", err)
+	}
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "schema.jsonl")
+	lines := []string{
+		`{"sessionId":"schema","message":{"role":"user","content":[{"type":"tool_use","id":"tu_1","name":"Read","input":{"file_path":"/tmp/a.go"}}]}}`,
+		`{"sessionId":"schema","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":[{"type":"text","text":"package main"}]}]}}`,
+		`{"sessionId":"schema","message":{"role":"assistant","usage":{"input_tokens":900,"output_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"done"}]}}`,
+	}
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write session: %v", err)
+	}
+
+	// --cut-candidates included: that is the additive field with its own $def, and
+	// the shape the v0.3 schema bug broke.
+	out, err := runCmd(t, p, "--json", "--cut-candidates", "3")
+	if err != nil {
+		t.Fatalf("--json run: %v\n%s", err, out)
+	}
+	var emitted map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &emitted); err != nil {
+		t.Fatalf("decode emitted document: %v\n%s", err, out)
+	}
+
+	for k := range emitted {
+		if _, ok := schemaDoc.Properties[k]; !ok {
+			t.Errorf("emitted top-level key %q is not declared in allocation_v1.json (additionalProperties:false rejects it)", k)
+		}
+	}
+	for _, r := range schemaDoc.Required {
+		if _, ok := emitted[r]; !ok {
+			t.Errorf("required key %q missing from the emitted document", r)
+		}
+	}
+
+	// The nested shapes the encoder produces must also stay inside the schema.
+	var buckets map[string]struct {
+		Items []map[string]json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(emitted["buckets"], &buckets); err != nil {
+		t.Fatalf("decode buckets: %v", err)
+	}
+	sixBuckets := map[string]bool{"system": true, "skill": true, "mcp": true, "file": true, "reasoning": true, "output": true}
+	for name := range buckets {
+		if !sixBuckets[name] {
+			t.Errorf("emitted bucket %q is not one of the six declared buckets", name)
+		}
+	}
+	for name, bd := range buckets {
+		for _, it := range bd.Items {
+			for k := range it {
+				if k != "name" && k != "tokens" && k != "source_ref" {
+					t.Errorf("bucket %q item key %q is not declared by $defs/item", name, k)
+				}
+			}
+		}
+	}
+
+	var cuts []map[string]json.RawMessage
+	if err := json.Unmarshal(emitted["cut_candidates"], &cuts); err != nil {
+		t.Fatalf("decode cut_candidates: %v", err)
+	}
+	if len(cuts) == 0 {
+		t.Fatal("fixture has a named Read item, so --cut-candidates must emit at least one entry")
+	}
+	for _, c := range cuts {
+		if len(c) != 4 {
+			t.Errorf("cut_candidate carries %d keys, want the 4 declared by $defs/cutCandidate: %v", len(c), c)
+		}
+		for _, k := range []string{"bucket", "name", "tokens", "window_share"} {
+			if _, ok := c[k]; !ok {
+				t.Errorf("cut_candidate missing declared key %q", k)
+			}
+		}
 	}
 }

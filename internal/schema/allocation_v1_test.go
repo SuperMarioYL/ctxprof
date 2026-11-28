@@ -111,14 +111,19 @@ func TestSchema_CutCandidatesDeclared(t *testing.T) {
 	}
 }
 
-// TestSchema_EmittedDocumentsValidate structurally checks the two documents the
-// CLI actually emits against the schema's additionalProperties:false top level:
+// TestSchema_EmittedDocumentsValidate structurally checks two documents SHAPED
+// like the ones the CLI emits against the schema's additionalProperties:false top
+// level:
 //   - a plain --json document (no cut_candidates), and
 //   - a --json --cut-candidates document (cut_candidates present).
 //
-// Both must have only declared top-level keys; the second is the case the bug
-// broke. This is a stdlib-only structural check (declared-keys + required),
-// not a full JSON-schema engine.
+// Both must have only declared top-level keys; the second is the case the v0.3
+// cut_candidates bug broke. This is a stdlib-only structural check of the schema
+// itself (declared keys + required), not a full JSON-schema engine, and the
+// documents below are handcrafted — so a key the real encoder adds would go
+// unseen here. The emission contract is gated end-to-end by
+// cmd/ctxprof/main_test.go:TestJSONOutputValidatesAgainstEmbeddedSchema, which
+// decodes the document the CLI actually produces.
 func TestSchema_EmittedDocumentsValidate(t *testing.T) {
 	doc := loadSchema(t)
 	props := doc["properties"].(map[string]any)

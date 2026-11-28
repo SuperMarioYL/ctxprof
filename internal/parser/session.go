@@ -16,10 +16,16 @@ import (
 // debugging output.
 const excerptMax = 120
 
-// scannerBufferMax is the longest JSONL line the parser will accept. Claude
-// Code lines occasionally cross a few MB when a tool_result carries a large
-// file dump, so we lift the default 64 KiB scanner limit.
-const scannerBufferMax = 64 << 20
+// maxLineBytes is the longest JSONL line the parser will accept. Claude Code
+// lines routinely cross a few MB and can cross this cap entirely, because a
+// whole tool_result — including a base64 image, PDF or large file dump — is
+// written into a single line.
+//
+// A line longer than the cap is treated exactly like an invalid-JSON line: it
+// is skipped and counted (MalformedLines / FirstMalformedLine), not returned as
+// a fatal error. One unparseable line must never throw away the turns around
+// it; that skip-and-report contract is what the caller's warning is for.
+const maxLineBytes = 64 << 20
 
 // ParseFile opens path and parses its JSONL contents into a Session.
 func ParseFile(path string) (*Session, error) {
@@ -56,74 +62,143 @@ func ParseFile(path string) (*Session, error) {
 // user. Skipping the line keeps the per-turn balance honest; the counter is what
 // lets the CLI say the totals are incomplete.
 //
+// A line longer than maxLineBytes is skipped and counted the same way: it cannot
+// be a record we can read, and letting it end the parse would discard every other
+// turn in the file (see readLine).
+//
 // Per the §2 contract in mvp_plan.md, Usage is populated only for assistant
 // turns and is read straight from message.usage.{input_tokens,
 // output_tokens, cache_read_input_tokens, cache_creation_input_tokens}.
 // User turns carry no usage in the source data so Turn.Usage stays nil.
 func ParseReader(r io.Reader) (*Session, error) {
-	sess := &Session{Turns: []Turn{}}
+	return parseReader(r, maxLineBytes)
+}
 
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 1<<16), scannerBufferMax)
+// parseReader is ParseReader with an explicit per-line byte cap. The cap is a
+// parameter — not just the maxLineBytes constant — so the over-cap path is
+// exercisable from a test without materializing a 64 MiB fixture.
+//
+// Input is read line by line with a bufio.Reader rather than a bufio.Scanner
+// because Scanner stops permanently on an over-long token: its Err() is fatal
+// for the rest of the stream. Here an over-cap line is drained to its newline
+// and counted as malformed, so the surrounding turns still parse.
+func parseReader(r io.Reader, maxLine int) (*Session, error) {
+	sess := &Session{Turns: []Turn{}}
+	br := bufio.NewReaderSize(r, 64<<10)
 
 	idx := 0
 	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	for {
+		raw, overlong, readErr := readLine(br, maxLine)
+		if readErr != nil && readErr != io.EOF {
+			return nil, fmt.Errorf("scan jsonl: %w", readErr)
 		}
-		if !gjson.Valid(line) {
+		if readErr == io.EOF && len(raw) == 0 {
+			break // stream exhausted (also the empty-file case)
+		}
+
+		lineNo++
+		if overlong {
 			sess.MalformedLines++
 			if sess.FirstMalformedLine == 0 {
 				sess.FirstMalformedLine = lineNo
 			}
-			continue
+		} else {
+			parseLine(sess, raw, lineNo, &idx)
 		}
 
-		if sess.ID == "" {
-			if sid := gjson.Get(line, "sessionId"); sid.Exists() {
-				sess.ID = sid.String()
-			}
+		if readErr == io.EOF {
+			break // last line had no trailing newline
 		}
-
-		msg := gjson.Get(line, "message")
-		if !msg.Exists() {
-			continue
-		}
-
-		var role Role
-		switch msg.Get("role").String() {
-		case "user":
-			role = RoleUser
-		case "assistant":
-			role = RoleAssistant
-		default:
-			continue
-		}
-
-		turn := Turn{Idx: idx, Role: role}
-		idx++
-
-		if role == RoleAssistant {
-			if u := msg.Get("usage"); u.Exists() {
-				turn.Usage = &Usage{
-					InputTokens:              int(u.Get("input_tokens").Int()),
-					OutputTokens:             int(u.Get("output_tokens").Int()),
-					CacheReadInputTokens:     int(u.Get("cache_read_input_tokens").Int()),
-					CacheCreationInputTokens: int(u.Get("cache_creation_input_tokens").Int()),
-				}
-			}
-		}
-
-		turn.Blocks = blocksFromMessage(msg)
-		sess.Turns = append(sess.Turns, turn)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan jsonl: %w", err)
 	}
 	return sess, nil
+}
+
+// readLine returns the next newline-terminated line (without the newline),
+// keeping at most maxLine bytes of it. A longer line is drained through its
+// newline and reported as overlong, so the caller skips exactly one line and
+// resumes at the next one. err is io.EOF once the stream is exhausted.
+func readLine(br *bufio.Reader, maxLine int) (line string, overlong bool, err error) {
+	var sb strings.Builder
+	for {
+		chunk, readErr := br.ReadSlice('\n')
+		if !overlong {
+			room := maxLine - sb.Len()
+			if room < 0 {
+				room = 0
+			}
+			if len(chunk) > room {
+				sb.Write(chunk[:room])
+				overlong = true
+			} else {
+				sb.Write(chunk)
+			}
+		}
+		switch readErr {
+		case nil:
+			return strings.TrimSuffix(sb.String(), "\n"), overlong, nil
+		case bufio.ErrBufferFull:
+			continue
+		default:
+			return sb.String(), overlong, readErr
+		}
+	}
+}
+
+// parseLine folds one input line into sess. lineNo is 1-based and only used to
+// record the first malformed line; idx is the running turn index. Blank lines,
+// invalid JSON and valid-JSON records without a message are all skipped, but
+// only invalid JSON is counted as malformed.
+func parseLine(sess *Session, raw string, lineNo int, idx *int) {
+	line := strings.TrimSpace(raw)
+	if line == "" {
+		return
+	}
+	if !gjson.Valid(line) {
+		sess.MalformedLines++
+		if sess.FirstMalformedLine == 0 {
+			sess.FirstMalformedLine = lineNo
+		}
+		return
+	}
+
+	if sess.ID == "" {
+		if sid := gjson.Get(line, "sessionId"); sid.Exists() {
+			sess.ID = sid.String()
+		}
+	}
+
+	msg := gjson.Get(line, "message")
+	if !msg.Exists() {
+		return
+	}
+
+	var role Role
+	switch msg.Get("role").String() {
+	case "user":
+		role = RoleUser
+	case "assistant":
+		role = RoleAssistant
+	default:
+		return
+	}
+
+	turn := Turn{Idx: *idx, Role: role}
+	*idx = *idx + 1
+
+	if role == RoleAssistant {
+		if u := msg.Get("usage"); u.Exists() {
+			turn.Usage = &Usage{
+				InputTokens:              int(u.Get("input_tokens").Int()),
+				OutputTokens:             int(u.Get("output_tokens").Int()),
+				CacheReadInputTokens:     int(u.Get("cache_read_input_tokens").Int()),
+				CacheCreationInputTokens: int(u.Get("cache_creation_input_tokens").Int()),
+			}
+		}
+	}
+
+	turn.Blocks = blocksFromMessage(msg)
+	sess.Turns = append(sess.Turns, turn)
 }
 
 // blocksFromMessage flattens message.content into typed Blocks.

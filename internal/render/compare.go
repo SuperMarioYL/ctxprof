@@ -129,6 +129,8 @@ func Compare(w io.Writer, oldLabel, newLabel string, buckets []BucketDelta, item
 	const labelW = 10
 	const cellW = 12
 
+	oldLabel, newLabel = sanitizeControl(oldLabel), sanitizeControl(newLabel)
+
 	fmt.Fprintf(w, "compare  %s → %s  (Δ = new − old)\n", oldLabel, newLabel)
 
 	// Bucket table header.
@@ -163,7 +165,7 @@ func Compare(w io.Writer, oldLabel, newLabel string, buckets []BucketDelta, item
 		fmt.Fprintf(w, "  %2d. %s %s  %s → %s  (%s)\n",
 			i+1,
 			colored,
-			padRight(truncate(it.Name, 32), 32),
+			padRight(truncate(sanitizeControl(it.Name), 32), 32),
 			rightAlign(humanInt(it.Old), 8),
 			rightAlign(humanInt(it.New), 8),
 			signedHuman(it.Delta),

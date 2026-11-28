@@ -38,7 +38,7 @@ func Trend(w io.Writer, points []TrendPoint, opts TreeOptions) error {
 	// Header: session labels.
 	fmt.Fprintf(w, "%s", padRight("bucket", labelW))
 	for _, p := range points {
-		fmt.Fprintf(w, "%s", rightAlign(truncate(p.Label, cellW-1), cellW))
+		fmt.Fprintf(w, "%s", rightAlign(truncate(sanitizeControl(p.Label), cellW-1), cellW))
 	}
 	fmt.Fprintf(w, "%s\n", rightAlign("Δ first→last", cellW+3))
 
@@ -110,7 +110,7 @@ func CutCandidates(w io.Writer, cuts []attribute.CutCandidate, alloc parser.Allo
 		fmt.Fprintf(w, "  %2d. %s %s  %s  (%.1f%% of window)\n",
 			i+1,
 			colored,
-			padRight(truncate(c.Name, 32), 32),
+			padRight(truncate(sanitizeControl(c.Name), 32), 32),
 			rightAlign(humanInt(c.Tokens), 8),
 			c.WindowShare*100,
 		)

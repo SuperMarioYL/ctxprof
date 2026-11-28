@@ -23,7 +23,7 @@ import (
 // It must carry the real release number and stay in lockstep with the VERSION file
 // (asserted by TestVersionVarTracksVersionFile), so a no-ldflags build reports the
 // shipped version instead of a stale dev marker.
-var version = "0.12.0"
+var version = "0.13.0"
 
 var (
 	flagJSON          bool
@@ -129,6 +129,13 @@ func resolveWindowMax(cmd *cobra.Command, w int) int {
 // never silent: without the warning the user sees a confidently wrong allocation
 // (a fabricated system-prompt figure and an inflated window-%) and no hint that a
 // line was dropped.
+//
+// It also warns when the file yielded no turn carrying message.usage at all. Such
+// a file — empty, not a session at all, a user-turns-only record, or a subagent
+// transcript — would otherwise render "0 / 200,000 tokens (0% of window)" and
+// exit 0, which reads exactly like a real session that used no context. Pointing
+// ctxprof at the wrong file is easy (bare ctxprof auto-discovers the newest .jsonl
+// under ~/.claude/projects/), so the empty report has to say it is empty.
 func parseSession(cmd *cobra.Command, path string) (*parser.Session, error) {
 	sess, err := parser.ParseFile(path)
 	if err != nil {
@@ -138,6 +145,18 @@ func parseSession(cmd *cobra.Command, path string) (*parser.Session, error) {
 		fmt.Fprintf(cmd.ErrOrStderr(),
 			"warning: skipped %d unparseable line(s) in %s (first at line %d); reported totals are incomplete\n",
 			sess.MalformedLines, path, sess.FirstMalformedLine)
+	}
+	attributable := false
+	for _, t := range sess.Turns {
+		if t.Usage != nil {
+			attributable = true
+			break
+		}
+	}
+	if !attributable {
+		fmt.Fprintf(cmd.ErrOrStderr(),
+			"warning: no assistant turns with usage in %s; nothing was attributed (is this a Claude Code session file?)\n",
+			path)
 	}
 	return sess, nil
 }
