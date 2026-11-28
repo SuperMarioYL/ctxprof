@@ -222,6 +222,16 @@
           "zh": "CLI 提供以下操作。示例之外的命令需要替换成你的文件路径或标识。"
         },
         "code": "go run ./cmd/ctxprof --session examples/sample-session.jsonl --json\ngo run ./cmd/ctxprof --session examples/sample-session.jsonl --cut-candidates 10\n# Compare your own sessions, old first:\nctxprof compare old.jsonl new.jsonl --json\nctxprof trend session-a.jsonl session-b.jsonl"
+      },
+      {
+        "title": {
+          "en": "Reading untrusted sessions",
+          "zh": "读取不可信会话"
+        },
+        "body": {
+          "en": "Control characters in session-derived names and ids are escaped before they reach the terminal. A JSONL line over 64 MiB is skipped and reported instead of ending the run, and a file with no recorded usage warns on stderr instead of passing silently.",
+          "zh": "会话中的名称与标识含控制字符时，输出到终端前会先转义。超过 64 MiB 的 JSONL 行会被跳过并给出提示，而不是中断整个运行；没有任何用量记录的文件会在 stderr 明确警告，而不是静默通过。"
+        }
       }
     ]
   }
